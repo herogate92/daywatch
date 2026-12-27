@@ -6,12 +6,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
-import okhttp3.Request
 import java.io.File
-import java.io.FileOutputStream
 import java.util.concurrent.TimeUnit
 
 data class SttPackFiles(
@@ -21,18 +18,28 @@ data class SttPackFiles(
     val vadFile: File
 ) {
     val isVadReady: Boolean
-        get() = vadFile.exists() && vadFile.length() > 100_000L
+        get() = vadFile.length() >= MIN_VAD_BYTES
 
     val isReady: Boolean
-        get() = encoderFile.exists() && encoderFile.length() > 10_000_000L &&
-            decoderFile.exists() && decoderFile.length() > 10_000_000L &&
-            tokensFile.exists() && tokensFile.length() > 1_000L &&
+        get() = encoderFile.length() >= MIN_ENCODER_BYTES &&
+            decoderFile.length() >= MIN_DECODER_BYTES &&
+            tokensFile.length() >= MIN_TOKENS_BYTES &&
             isVadReady
 
     val totalSizeMb: Long
         get() = if (!isReady) 0L
         else (encoderFile.length() + decoderFile.length() + tokensFile.length() + vadFile.length()) / (1024L * 1024L)
+
+    /** Slightly below the real sizes. Older versions could leave a cut-off file behind that must not count. */
+    companion object {
+        const val MIN_ENCODER_BYTES = 100_000_000L
+        const val MIN_DECODER_BYTES = 235_000_000L
+        const val MIN_TOKENS_BYTES = 700_000L
+        const val MIN_VAD_BYTES = 2_000_000L
+    }
 }
+
+private class SttDownloadItem(val url: String, val target: File, val label: String, val minBytes: Long)
 
 data class SttDownloadState(
     val isDownloading: Boolean = false,
@@ -57,7 +64,7 @@ class LocalSttManager(private val context: Context) {
             "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-small/resolve/main/small-tokens.txt"
         private const val SILERO_VAD_URL =
             "https://huggingface.co/csukuangfj/vad/resolve/main/silero_vad_v5.onnx"
-        private const val ESTIMATED_TOTAL_BYTES = 377_798_428L
+        const val ESTIMATED_TOTAL_BYTES = 377_798_428L
     }
 
     private val client = OkHttpClient.Builder()
@@ -77,7 +84,7 @@ class LocalSttManager(private val context: Context) {
         // Reuse existing silero_vad_v5.onnx from prior sensevoice folder if present
         val legacyVad = File(context.filesDir, "stt_models/sensevoice/silero_vad_v5.onnx")
         val targetVad = File(vadDir(), "silero_vad_v5.onnx")
-        if (!targetVad.exists() && legacyVad.exists() && legacyVad.length() > 100_000L) {
+        if (!targetVad.exists() && legacyVad.length() >= SttPackFiles.MIN_VAD_BYTES) {
             legacyVad.copyTo(targetVad, overwrite = true)
         }
         return SttPackFiles(
@@ -100,10 +107,10 @@ class LocalSttManager(private val context: Context) {
         }
 
         val items = listOf(
-            Triple(SILERO_VAD_URL, files.vadFile, "Silero VAD v5 (음성 구간 감지기)"),
-            Triple(WHISPER_TOKENS_URL, files.tokensFile, "Whisper 한국어 토큰 사전"),
-            Triple(WHISPER_ENCODER_URL, files.encoderFile, "Whisper Small 인코더 (107 MB)"),
-            Triple(WHISPER_DECODER_URL, files.decoderFile, "Whisper Small 디코더 (250 MB)")
+            SttDownloadItem(SILERO_VAD_URL, files.vadFile, "Silero VAD v5 (음성 구간 감지기)", SttPackFiles.MIN_VAD_BYTES),
+            SttDownloadItem(WHISPER_TOKENS_URL, files.tokensFile, "Whisper 한국어 토큰 사전", SttPackFiles.MIN_TOKENS_BYTES),
+            SttDownloadItem(WHISPER_ENCODER_URL, files.encoderFile, "Whisper Small 인코더 (107 MB)", SttPackFiles.MIN_ENCODER_BYTES),
+            SttDownloadItem(WHISPER_DECODER_URL, files.decoderFile, "Whisper Small 디코더 (250 MB)", SttPackFiles.MIN_DECODER_BYTES)
         )
 
         var completedOffset = 0L
@@ -115,54 +122,25 @@ class LocalSttManager(private val context: Context) {
         )
 
         try {
-            for ((url, target, label) in items) {
-                if (target.exists() && target.length() > 1000L) {
-                    completedOffset += target.length()
-                    continue
-                }
-                val part = File(target.parentFile, "${target.name}.part")
-                val req = Request.Builder().url(url).build()
-                client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) error("STT 모델 다운로드 실패 (HTTP ${resp.code})")
-                    val body = resp.body ?: error("응답 본문이 비어 있습니다.")
-                    body.byteStream().use { input ->
-                        FileOutputStream(part).use { out ->
-                            val buf = ByteArray(64 * 1024)
-                            var fileCopied = 0L
-                            var lastUpdate = 0L
-                            while (isActive) {
-                                val n = input.read(buf)
-                                if (n == -1) break
-                                out.write(buf, 0, n)
-                                fileCopied += n
-                                val now = System.currentTimeMillis()
-                                if (now - lastUpdate >= 250L) {
-                                    lastUpdate = now
-                                    _downloadState.value = SttDownloadState(
-                                        isDownloading = true,
-                                        currentFileLabel = label,
-                                        downloadedBytes = completedOffset + fileCopied,
-                                        totalBytes = ESTIMATED_TOTAL_BYTES
-                                    )
-                                }
-                            }
-                            completedOffset += fileCopied
-                        }
+            for (item in items) {
+                if (item.target.length() < item.minBytes) {
+                    client.downloadModel(item.url, item.target) { copied, _ ->
+                        _downloadState.value = SttDownloadState(
+                            isDownloading = true,
+                            currentFileLabel = item.label,
+                            downloadedBytes = completedOffset + copied,
+                            totalBytes = ESTIMATED_TOTAL_BYTES
+                        )
                     }
                 }
-                if (target.exists()) target.delete()
-                if (!part.renameTo(target)) error("STT 파일 저장 실패: ${target.name}")
+                completedOffset += item.target.length()
             }
             _downloadState.value = SttDownloadState()
             onReady()
         } catch (e: CancellationException) {
-            whisperDir().listFiles { _, name -> name.endsWith(".part") }?.forEach { it.delete() }
-            vadDir().listFiles { _, name -> name.endsWith(".part") }?.forEach { it.delete() }
             _downloadState.value = SttDownloadState()
             throw e
         } catch (e: Throwable) {
-            whisperDir().listFiles { _, name -> name.endsWith(".part") }?.forEach { it.delete() }
-            vadDir().listFiles { _, name -> name.endsWith(".part") }?.forEach { it.delete() }
             _downloadState.value = SttDownloadState(error = e.message ?: "STT 다운로드 오류")
         }
     }

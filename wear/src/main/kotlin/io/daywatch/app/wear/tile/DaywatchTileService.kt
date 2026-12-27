@@ -8,8 +8,8 @@ import androidx.wear.protolayout.LayoutElementBuilders
 import androidx.wear.protolayout.ModifiersBuilders
 import androidx.wear.protolayout.ResourceBuilders
 import androidx.wear.protolayout.TimelineBuilders
-import androidx.wear.protolayout.material.Button
-import androidx.wear.protolayout.material.ButtonColors
+import androidx.wear.protolayout.material.ChipColors
+import androidx.wear.protolayout.material.CompactChip
 import androidx.wear.protolayout.material.Text
 import androidx.wear.protolayout.material.Typography
 import androidx.wear.protolayout.material.layouts.PrimaryLayout
@@ -18,8 +18,8 @@ import androidx.wear.tiles.TileBuilders
 import androidx.wear.tiles.TileService
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
-import io.daywatch.app.shared.WatchRecordingState
 import io.daywatch.app.wear.WearMainActivity
+import io.daywatch.app.wear.glance.RecordingGlance
 import io.daywatch.app.wear.service.WatchRecordingService
 
 /**
@@ -32,8 +32,8 @@ class DaywatchTileService : TileService() {
     }
 
     override fun onTileRequest(requestParams: RequestBuilders.TileRequest): ListenableFuture<TileBuilders.Tile> {
-        val state = WatchRecordingService.status.value.state
-        val isActive = state != WatchRecordingState.IDLE
+        val glance = RecordingGlance.of(WatchRecordingService.status.value.state)
+        val isActive = glance != RecordingGlance.OFF
 
         val openAppClickable = ModifiersBuilders.Clickable.Builder()
             .setId("open_daywatch")
@@ -49,13 +49,17 @@ class DaywatchTileService : TileService() {
             )
             .build()
 
-        val label = if (isActive) "녹음 진행 중" else "하루의 대화를\n글로 남기세요"
+        val label = when (glance) {
+            RecordingGlance.OFF -> "하루의 대화를\n글로 남기세요"
+            RecordingGlance.ON -> "녹음 진행 중"
+            RecordingGlance.PAUSED -> "녹음 일시 정지"
+        }
         val buttonText = if (isActive) "열기" else "시작"
 
-        val primaryButton = Button.Builder(this, openAppClickable)
-            .setTextContent(buttonText)
-            .setButtonColors(
-                ButtonColors(
+        // The bottom of a tile only has room for a compact chip; a round button gets cut off
+        val primaryButton = CompactChip.Builder(this, buttonText, openAppClickable, requestParams.deviceConfiguration)
+            .setChipColors(
+                ChipColors(
                     /* backgroundColor = */ argb(0xFFF65863.toInt()),
                     /* contentColor = */ argb(0xFFF7F3EE.toInt())
                 )

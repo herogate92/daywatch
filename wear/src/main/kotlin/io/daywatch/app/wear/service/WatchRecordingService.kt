@@ -16,6 +16,7 @@ import io.daywatch.app.shared.WatchRecordingState
 import io.daywatch.app.shared.WatchStatusSnapshot
 import io.daywatch.app.wear.R
 import io.daywatch.app.wear.WearMainActivity
+import io.daywatch.app.wear.glance.RecordingGlance
 import io.daywatch.app.wear.audio.WatchAudioRecorder
 import io.daywatch.app.wear.health.WatchHealthMonitor
 import io.daywatch.app.wear.sync.WatchSyncManager
@@ -111,7 +112,9 @@ class WatchRecordingService : Service() {
                     heartRateBpm = healthMonitor.heartRateBpm.value,
                     isOnBody = healthMonitor.isOnBody.value
                 )
+                val glanceChanged = RecordingGlance.of(state) != RecordingGlance.of(_status.value.state)
                 _status.value = snapshot
+                if (glanceChanged) RecordingGlance.refresh(applicationContext)
 
                 val now = System.currentTimeMillis()
                 if (now - lastStatusPublishMs >= 2000L || state == WatchRecordingState.IDLE) {
@@ -177,7 +180,12 @@ class WatchRecordingService : Service() {
 
     private fun updateNotification(state: WatchRecordingState) {
         val nm = getSystemService(NotificationManager::class.java)
-        nm.notify(NOTIFICATION_ID, buildNotification(state))
+        if (state == WatchRecordingState.IDLE) {
+            // The service reports idle once more while it shuts down, and nothing would remove a notification then
+            nm.cancel(NOTIFICATION_ID)
+        } else {
+            nm.notify(NOTIFICATION_ID, buildNotification(state))
+        }
     }
 
     private fun buildNotification(state: WatchRecordingState): Notification {

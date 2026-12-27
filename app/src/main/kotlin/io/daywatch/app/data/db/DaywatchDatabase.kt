@@ -16,7 +16,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         DailySummaryEntity::class,
         SegmentEmbeddingEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class DaywatchDatabase : RoomDatabase() {
@@ -69,6 +69,12 @@ abstract class DaywatchDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `notes` ADD COLUMN `isUserEdited` INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         fun getInstance(context: Context): DaywatchDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -76,7 +82,7 @@ abstract class DaywatchDatabase : RoomDatabase() {
                     DaywatchDatabase::class.java,
                     "daywatch.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                     .build()
                     .also { INSTANCE = it }
             }

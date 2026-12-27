@@ -51,7 +51,11 @@ class TranscriptionEngine(private val context: Context) {
 
     private val json = Json { ignoreUnknownKeys = true }
 
-    suspend fun transcribe(wavFile: File, settings: DaywatchSettings): List<TranscribedSegment> {
+    suspend fun transcribe(
+        wavFile: File,
+        settings: DaywatchSettings,
+        onProgress: suspend (Int) -> Unit = {}
+    ): List<TranscribedSegment> {
         if (!wavFile.exists() || wavFile.length() <= 44) return emptyList()
 
         if (settings.processingMode == ProcessingMode.SERVER_API && settings.sttApiKey.isNotBlank()) {
@@ -60,7 +64,7 @@ class TranscriptionEngine(private val context: Context) {
         }
 
         // Stage 1 of the 2-stage local pipeline: dedicated fast Korean STT + Silero VAD timestamps
-        val sherpaSegments = LocalSherpaSttEngine.transcribe(context, wavFile)
+        val sherpaSegments = LocalSherpaSttEngine.transcribe(context, wavFile, onProgress)
         if (!sherpaSegments.isNullOrEmpty()) return sherpaSegments
 
         if (settings.processingMode == ProcessingMode.LOCAL_LITERT &&

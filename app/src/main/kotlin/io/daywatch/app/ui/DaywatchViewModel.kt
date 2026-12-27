@@ -13,13 +13,16 @@ import io.daywatch.app.data.db.NoteEntity
 import io.daywatch.app.data.db.NoteWithTodos
 import io.daywatch.app.data.db.TodoItemEntity
 import io.daywatch.app.data.db.SegmentEmbeddingEntity
+import io.daywatch.app.data.db.TranscriptSegmentEntity
 import io.daywatch.app.data.settings.DaywatchSettings
 import io.daywatch.app.data.settings.ProcessingMode
-import io.daywatch.app.domain.AskAnswer
+import io.daywatch.app.domain.AskTurn
 import io.daywatch.app.domain.IntelligenceEngine
+import io.daywatch.app.domain.NoteEdits
 import io.daywatch.app.domain.NoteMarkdown
 import io.daywatch.app.domain.LocalSemanticIndex
 import io.daywatch.app.domain.ProcessRecordingWorker
+import io.daywatch.app.domain.ProcessingOverview
 import io.daywatch.app.domain.RecentTopicsBriefing
 import io.daywatch.app.domain.local.LocalLiteRtEngine
 import io.daywatch.app.domain.local.LocalModelManager
@@ -40,17 +43,21 @@ import io.daywatch.app.wear.ConnectedWatchInfo
 import io.daywatch.app.wear.WatchBridgeClient
 import io.daywatch.app.wear.WatchCommandResult
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+
+private const val MAX_ASK_TURNS = 20
 
 enum class AskDateFilter(val label: String) {
     TODAY("오늘"),
@@ -97,6 +104,11 @@ class DaywatchViewModel(application: Application) : AndroidViewModel(application
         dao.observeDailySummaries()
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    /** Null when no recording is being processed. */
+    val processing: StateFlow<ProcessingOverview?> =
+        ProcessRecordingWorker.observeProgress(app)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
     private val _isRefreshingBriefing = MutableStateFlow(false)
     val isRefreshingBriefing: StateFlow<Boolean> = _isRefreshingBriefing.asStateFlow()
 
@@ -108,6 +120,11 @@ class DaywatchViewModel(application: Application) : AndroidViewModel(application
     val settings: StateFlow<DaywatchSettings> =
         settingsRepo.settings
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), DaywatchSettings())
+
+    /** Null while it is not known yet whether this is a first run. */
+    val onboardingDone: StateFlow<Boolean?> =
+        settingsRepo.onboardingDone
+            .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     val connectedWatch: StateFlow<ConnectedWatchInfo?> = WatchBridgeClient.connectedWatch
     val watchStatus: StateFlow<WatchStatusSnapshot> = WatchBridgeClient.watchStatus
@@ -130,18 +147,23 @@ class DaywatchViewModel(application: Application) : AndroidViewModel(application
     private val _askFilter = MutableStateFlow(AskDateFilter.TODAY)
     val askFilter: StateFlow<AskDateFilter> = _askFilter.asStateFlow()
 
-    private val _askLoading = MutableStateFlow(false)
-    val askLoading: StateFlow<Boolean> = _askLoading.asStateFlow()
+    /** The question being answered right now. */
+    private val _askPending = MutableStateFlow<String?>(null)
+    val askPending: StateFlow<String?> = _askPending.asStateFlow()
 
-    private val _askAnswer = MutableStateFlow<AskAnswer?>(null)
-    val askAnswer: StateFlow<AskAnswer?> = _askAnswer.asStateFlow()
+    /** Questions and answers so far, oldest first. Kept in memory only. */
+    private val _askTurns = MutableStateFlow<List<AskTurn>>(emptyList())
+    val askTurns: StateFlow<List<AskTurn>> = _askTurns.asStateFlow()
+    private var askJob: Job? = null
 
     private val _statusBanner = MutableStateFlow<String?>(null)
     val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
-            SampleDataSeeder.seedIfEmpty(dao)
+            // Samples belong to the first run only, so records someone deleted stay deleted
+            val onboarded = settingsRepo.prepareOnboarding(hasRecords = dao.countConversations() > 0)
+            if (!onboarded) SampleDataSeeder.seedIfEmpty(dao)
             WatchBridgeClient.refresh(app)
             val models = modelManager.listInstalledModels()
             _installedModels.value = models
@@ -157,27 +179,22 @@ class DaywatchViewModel(application: Application) : AndroidViewModel(application
     private suspend fun backfillSemanticEmbeddings() {
         val allConvs = dao.getAllConversations()
         val existingIds = dao.getAllEmbeddings().map { it.segmentId }.toSet()
-        val missing = mutableListOf<SegmentEmbeddingEntity>()
-        val now = System.currentTimeMillis()
-        for (c in allConvs) {
-            for (seg in c.segments) {
-                if (seg.id !in existingIds) {
-                    missing.add(
-                        SegmentEmbeddingEntity(
-                            segmentId = seg.id,
-                            conversationId = c.conversation.id,
-                            dayKey = c.conversation.dayKey,
-                            vectorBlob = LocalSemanticIndex.embedToBlob("${c.conversation.title} ${seg.text}"),
-                            updatedAtMs = now
-                        )
-                    )
-                }
-            }
+        val missing = allConvs.flatMap { c ->
+            c.segments.filter { it.id !in existingIds }
+                .map { embed(it, c.conversation.title, c.conversation.dayKey) }
         }
         if (missing.isNotEmpty()) {
             dao.upsertEmbeddings(missing)
         }
     }
+
+    private fun embed(segment: TranscriptSegmentEntity, title: String, dayKey: String) = SegmentEmbeddingEntity(
+        segmentId = segment.id,
+        conversationId = segment.conversationId,
+        dayKey = dayKey,
+        vectorBlob = LocalSemanticIndex.embedToBlob("$title ${segment.text}"),
+        updatedAtMs = System.currentTimeMillis()
+    )
 
     fun buildRecentTopics(convs: List<ConversationWithSegments>): RecentTopicsBriefing? =
         intelligence.buildRecentTopicsBriefing(convs)
@@ -212,6 +229,12 @@ class DaywatchViewModel(application: Application) : AndroidViewModel(application
     fun selectDay(dayKey: String) {
         _selectedDayKey.value = dayKey
     }
+
+    fun completeOnboarding() {
+        viewModelScope.launch { settingsRepo.completeOnboarding() }
+    }
+
+    suspend fun checkWatch() = WatchBridgeClient.refresh(app)
 
     fun refreshWatchConnection() {
         viewModelScope.launch(Dispatchers.IO) {
@@ -264,6 +287,25 @@ class DaywatchViewModel(application: Application) : AndroidViewModel(application
     fun toggleTodo(todoId: String, completed: Boolean) {
         viewModelScope.launch(Dispatchers.IO) {
             dao.setTodoCompleted(todoId, completed)
+        }
+    }
+
+    fun editNote(note: NoteEntity, title: String, summary: String, keyPoints: String) {
+        if (title.isBlank()) return
+        val edited = note.copy(
+            title = title.trim(),
+            summary = summary.trim(),
+            keyPointsJoined = NoteEdits.cleanKeyPoints(keyPoints)
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            // Search matches titles too, so it has to learn the new one
+            val embeddings = dao.getConversation(note.conversationId)?.segments.orEmpty()
+                .map { embed(it, edited.title, note.dayKey) }
+            _statusBanner.value = if (dao.saveEditedNote(edited, embeddings)) {
+                "노트를 고쳤어요."
+            } else {
+                "그사이 노트가 새로 정리되어 고치지 못했어요. 다시 시도해 주세요."
+            }
         }
     }
 
@@ -363,6 +405,10 @@ class DaywatchViewModel(application: Application) : AndroidViewModel(application
             val conv = dao.getConversation(conversationId)?.conversation
             conv?.audioFilePath?.let { File(it).delete() }
             dao.deleteConversation(conversationId)
+            // Answers quote the conversation, so they go with it
+            _askTurns.update { turns ->
+                turns.filter { turn -> turn.answer.citations.none { it.conversationId == conversationId } }
+            }
             _statusBanner.value = "대화를 삭제했어요."
         }
     }
@@ -373,7 +419,7 @@ class DaywatchViewModel(application: Application) : AndroidViewModel(application
             File(app.filesDir, "recordings").listFiles()?.forEach { it.delete() }
             dao.deleteAllConversations()
             dao.deleteAllDailySummaries()
-            _askAnswer.value = null
+            startNewQuestions()
             _statusBanner.value = "모든 대화와 녹음을 삭제했어요."
         }
     }
@@ -395,11 +441,18 @@ class DaywatchViewModel(application: Application) : AndroidViewModel(application
         _askFilter.value = AskDateFilter.CUSTOM
     }
 
+    /** Forgets the questions so far, so the next one stands on its own. */
+    fun startNewQuestions() {
+        askJob?.cancel()
+        _askPending.value = null
+        _askTurns.value = emptyList()
+    }
+
     fun askQuestion(query: String) {
         val trimmed = query.trim()
-        if (trimmed.isEmpty()) return
-        viewModelScope.launch(Dispatchers.IO) {
-            _askLoading.value = true
+        if (trimmed.isEmpty() || _askPending.value != null) return
+        _askPending.value = trimmed
+        askJob = viewModelScope.launch(Dispatchers.IO) {
             try {
                 val now = System.currentTimeMillis()
                 val dayFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
@@ -426,14 +479,17 @@ class DaywatchViewModel(application: Application) : AndroidViewModel(application
                     .associate { it.segmentId to LocalSemanticIndex.blobToFloatArray(it.vectorBlob) }
 
                 val currentSettings = settingsRepo.current()
-                _askAnswer.value = intelligence.answerQuestion(
+                val answer = intelligence.answerQuestion(
                     question = trimmed,
                     candidates = candidates,
                     settings = currentSettings,
-                    precomputedVectors = vectorMap
+                    precomputedVectors = vectorMap,
+                    history = _askTurns.value
                 )
+                ensureActive()
+                _askTurns.update { (it + AskTurn(now, trimmed, answer)).takeLast(MAX_ASK_TURNS) }
             } finally {
-                _askLoading.value = false
+                _askPending.compareAndSet(trimmed, null)
             }
         }
     }

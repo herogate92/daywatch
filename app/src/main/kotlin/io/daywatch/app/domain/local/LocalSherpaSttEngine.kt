@@ -117,7 +117,12 @@ object LocalSherpaSttEngine {
         return clips.takeIf { it.isNotEmpty() }
     }
 
-    suspend fun transcribe(context: Context, wavFile: File): List<TranscribedSegment>? =
+    /** [onProgress] gets the share of the speech transcribed so far, from 0 to 100. */
+    suspend fun transcribe(
+        context: Context,
+        wavFile: File,
+        onProgress: suspend (Int) -> Unit = {}
+    ): List<TranscribedSegment>? =
         withContext(Dispatchers.IO) {
             val pack = LocalSttManager(context).packFiles()
             if (!pack.isReady || !wavFile.exists() || wavFile.length() <= 44L) {
@@ -135,7 +140,11 @@ object LocalSherpaSttEngine {
                     // Reuse already-loaded samples instead of reading WAV twice
                     val clips = extractSpeechClipsFromSamples(pack.vadFile, samples)
                     if (!clips.isNullOrEmpty()) {
+                        val speechSamples = clips.sumOf { it.samples.size.toLong() }.coerceAtLeast(1L)
+                        var doneSamples = 0L
                         for (clip in clips) {
+                            onProgress((doneSamples * 100 / speechSamples).toInt())
+                            doneSamples += clip.samples.size
                             val text = decodeSamples(rec, clip.samples)
                             if (text.isNotBlank()) {
                                 segments.add(

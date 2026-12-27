@@ -64,6 +64,7 @@ import androidx.wear.compose.material.ToggleChipDefaults
 import androidx.wear.compose.material.Vignette
 import androidx.wear.compose.material.VignettePosition
 import io.daywatch.app.shared.WatchRecordingState
+import io.daywatch.app.wear.glance.RecordingGlance
 import io.daywatch.app.wear.service.WatchRecordingService
 import io.daywatch.app.wear.sync.WatchSyncManager
 import io.daywatch.app.wear.ui.DaywatchWearTheme
@@ -80,6 +81,8 @@ class WearMainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         WatchSyncManager.refreshPendingCount(this)
+        // The watch may have ended the app while it was recording, and the watch face would still say so
+        RecordingGlance.refresh(this)
         if (intent?.getBooleanExtra(EXTRA_AUTO_START, false) == true) {
             autoStartSignal++
         }

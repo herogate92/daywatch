@@ -6,10 +6,11 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import io.daywatch.app.domain.Onboarding
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
-import kotlin.random.Random
+import java.security.SecureRandom
 
 private val Context.dataStore by preferencesDataStore(name = "daywatch_settings")
 
@@ -52,6 +53,7 @@ class SettingsRepository(private val context: Context) {
         val AUDIO_RETENTION_DAYS = intPreferencesKey("audio_retention_days")
         val HEALTH_CONTEXT_ENABLED = booleanPreferencesKey("health_context_enabled")
         val MCP_PASSCODE = stringPreferencesKey("mcp_passcode")
+        val ONBOARDING_DONE = booleanPreferencesKey("onboarding_done")
     }
 
     val settings: Flow<DaywatchSettings> = context.dataStore.data.map { prefs ->
@@ -76,7 +78,26 @@ class SettingsRepository(private val context: Context) {
         )
     }
 
+    /** Null until [prepareOnboarding] has decided. */
+    val onboardingDone: Flow<Boolean?> = context.dataStore.data.map { it[Keys.ONBOARDING_DONE] }
+
     suspend fun current(): DaywatchSettings = settings.first()
+
+    /** Decides once whether this is a first run, and returns whether the guide is already done. */
+    suspend fun prepareOnboarding(hasRecords: Boolean): Boolean {
+        val prefs = context.dataStore.edit {
+            it[Keys.ONBOARDING_DONE] = Onboarding.isDone(
+                savedFlag = it[Keys.ONBOARDING_DONE],
+                hasSettings = it.asMap().isNotEmpty(),
+                hasRecords = hasRecords
+            )
+        }
+        return prefs[Keys.ONBOARDING_DONE] == true
+    }
+
+    suspend fun completeOnboarding() {
+        context.dataStore.edit { it[Keys.ONBOARDING_DONE] = true }
+    }
 
     suspend fun setProcessingMode(mode: ProcessingMode) {
         context.dataStore.edit { it[Keys.PROCESSING_MODE] = mode.name }
@@ -135,7 +156,8 @@ class SettingsRepository(private val context: Context) {
     suspend fun rotateMcpPasscode(): String {
         val code = buildString {
             val alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-            repeat(8) { append(alphabet[Random.nextInt(alphabet.length)]) }
+            val random = SecureRandom()
+            repeat(8) { append(alphabet[random.nextInt(alphabet.length)]) }
         }
         context.dataStore.edit { it[Keys.MCP_PASSCODE] = code }
         return code

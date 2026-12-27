@@ -56,13 +56,14 @@ fun McpConnectScreen(
     val context = LocalContext.current
     var copiedNotice by remember { mutableStateOf(false) }
 
-    val bridgePrompt = remember(mcpState.localIp, mcpState.port, passcode) {
+    val bridgePrompt = remember(mcpState.localIp, mcpState.port, mcpState.fingerprint, passcode) {
         """
         하루지기(Daywatch) MCP 연결 정보 (읽기 전용):
-        - URL: http://${mcpState.localIp}:${mcpState.port}
+        - URL: https://${mcpState.localIp}:${mcpState.port}
         - Token: $passcode
-        - 실행 명령: node daywatch-mcp-bridge.mjs --url http://${mcpState.localIp}:${mcpState.port} --token $passcode
-        사용 가능한 도구: search, read_transcript, read_note, daily_summary
+        - 인증서 지문(SHA-256): ${mcpState.fingerprint}
+        - 실행 명령: node daywatch-mcp-bridge.mjs --url https://${mcpState.localIp}:${mcpState.port} --token $passcode --fingerprint ${mcpState.fingerprint}
+        사용 가능한 도구: search, read_transcript, read_note, list_todos, daily_summary
         """.trimIndent()
     }
 
@@ -111,7 +112,7 @@ fun McpConnectScreen(
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
                             text = if (mcpState.isRunning) {
-                                "활성화됨 · 읽기 전용만 허용"
+                                "켜짐 · 암호화 연결, 읽기만 가능"
                             } else {
                                 "켜 둔 동안만 컴퓨터 AI 에이전트가 접근할 수 있어요"
                             },
@@ -133,7 +134,7 @@ fun McpConnectScreen(
                     Spacer(modifier = Modifier.height(16.dp))
                     Text("로컬 주소", color = DaywatchColors.Faint, fontSize = 12.sp)
                     Text(
-                        text = "http://${mcpState.localIp}:${mcpState.port}",
+                        text = "https://${mcpState.localIp}:${mcpState.port}",
                         color = DaywatchColors.Cream,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 14.sp
@@ -159,6 +160,21 @@ fun McpConnectScreen(
                             Text("암호 새로 발급", color = DaywatchColors.Cream, fontSize = 12.sp)
                         }
                     }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text("이 폰의 인증서 지문", color = DaywatchColors.Faint, fontSize = 12.sp)
+                    Text(
+                        text = mcpState.fingerprint.chunked(4).joinToString(" "),
+                        color = DaywatchColors.Sub,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp
+                    )
+                    Text(
+                        text = "PC가 이 지문으로 진짜 이 폰인지 확인한 뒤에만 암호를 보내요.",
+                        color = DaywatchColors.Faint,
+                        fontSize = 12.sp
+                    )
 
                     mcpState.lastClientInfo?.let { client ->
                         Spacer(modifier = Modifier.height(8.dp))
@@ -213,6 +229,7 @@ fun McpConnectScreen(
                 ToolRow("search", "키워드로 문장 찾기 (시각과 대화 ID 포함)")
                 ToolRow("read_transcript", "특정 대화의 전체 앞뒤 문장 읽기")
                 ToolRow("read_note", "정리된 노트 요약 및 할 일 읽기")
+                ToolRow("list_todos", "남은 할 일 모아 읽기")
                 ToolRow("daily_summary", "날짜를 골라 그날의 요약 읽기")
                 Text(
                     text = "읽기만 할 수 있고, 기록을 바꾸거나 지울 수는 없어요.",

@@ -7,6 +7,7 @@ import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.OutOfQuotaPolicy
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import io.daywatch.app.DaywatchApp
@@ -19,6 +20,9 @@ import io.daywatch.app.shared.AacTranscoder
 import io.daywatch.app.shared.DaywatchProtocol
 import io.daywatch.app.shared.RecordingChunkMeta
 import io.daywatch.app.shared.WavUtils
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.text.SimpleDateFormat
@@ -44,6 +48,8 @@ class ProcessRecordingWorker(
         private const val KEY_AUDIO_PATH = "wav_path"
         private const val KEY_META_JSON = "meta_json"
         private const val KEY_SOURCE_DEVICE = "source_device"
+        private const val KEY_STEP = "step"
+        private const val KEY_PERCENT = "percent"
         private val json = Json { ignoreUnknownKeys = true }
 
         fun enqueue(
@@ -69,6 +75,25 @@ class ProcessRecordingWorker(
                 request
             )
         }
+
+        /** The recordings still being processed or waiting, for the home screen. */
+        fun observeProgress(context: Context): Flow<ProcessingOverview?> =
+            WorkManager.getInstance(context)
+                // WorkManager tags every request with the name of its worker class
+                .getWorkInfosByTagFlow(ProcessRecordingWorker::class.java.name)
+                .map { infos ->
+                    ProcessingOverview.of(
+                        infos.filter { !it.state.isFinished }.map { info ->
+                            ProcessingItem(
+                                isRunning = info.state == WorkInfo.State.RUNNING,
+                                step = info.progress.getString(KEY_STEP)
+                                    ?.let { name -> ProcessingStep.entries.firstOrNull { it.name == name } },
+                                percent = info.progress.getInt(KEY_PERCENT, -1).takeIf { it >= 0 }
+                            )
+                        }
+                    )
+                }
+                .distinctUntilChanged()
 
         /**
          * Recovers any received .wav or .m4a files in filesDir/recordings/ that have not yet been
@@ -123,7 +148,17 @@ class ProcessRecordingWorker(
         private fun isCompressed(file: File) = file.extension == DaywatchProtocol.AUDIO_FORMAT_M4A
     }
 
+    private suspend fun report(step: ProcessingStep, percent: Int? = null) {
+        setProgress(
+            Data.Builder()
+                .putString(KEY_STEP, step.name)
+                .putInt(KEY_PERCENT, percent ?: -1)
+                .build()
+        )
+    }
+
     override suspend fun doWork(): Result {
+        report(ProcessingStep.PREPARING)
         val audioPath = inputData.getString(KEY_AUDIO_PATH) ?: return Result.failure()
         val metaJson = inputData.getString(KEY_META_JSON) ?: return Result.failure()
         val sourceDevice = inputData.getString(KEY_SOURCE_DEVICE) ?: "Galaxy Watch"
@@ -160,16 +195,21 @@ class ProcessRecordingWorker(
 
         val measuredDurationMs = WavUtils.estimateDurationMs(wavFile)
         val segments = try {
-            transcriptionEngine.transcribe(wavFile, settings)
+            report(ProcessingStep.TRANSCRIBING)
+            transcriptionEngine.transcribe(wavFile, settings) { report(ProcessingStep.TRANSCRIBING, it) }
         } finally {
             if (wavFile != audioFile) wavFile.delete()
         }
-        val digest = intelligenceEngine.summarizeConversation(
+        report(ProcessingStep.SUMMARIZING)
+        val freshDigest = intelligenceEngine.summarizeConversation(
             segments = segments,
             startedAtMs = meta.startedAtEpochMs,
             settings = settings
         )
+        // Read after the slow part, so an edit made while it ran is kept too
+        val digest = NoteEdits.keepUserText(freshDigest, dao.getNoteForConversation(meta.chunkId)?.note)
 
+        report(ProcessingStep.SAVING)
         val cal = Calendar.getInstance().apply { timeInMillis = meta.startedAtEpochMs }
         val dayKey = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(meta.startedAtEpochMs))
         val hourOfDay = cal.get(Calendar.HOUR_OF_DAY)
@@ -236,7 +276,8 @@ class ProcessRecordingWorker(
                 summary = digest.summary,
                 keyPointsJoined = digest.keyPoints.joinToString("\n"),
                 dayKey = dayKey,
-                createdAtMs = meta.endedAtEpochMs
+                createdAtMs = meta.endedAtEpochMs,
+                isUserEdited = digest !== freshDigest
             )
             todoEntities = TodoMerger.merge(
                 previous = previousTodos,

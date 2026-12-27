@@ -64,7 +64,9 @@ data class NoteEntity(
     val summary: String,
     val keyPointsJoined: String, // newline-separated bullet points
     val dayKey: String,
-    val createdAtMs: Long
+    val createdAtMs: Long,
+    /** Rewritten by the user, so summarizing the conversation again must keep its text. */
+    @ColumnInfo(defaultValue = "0") val isUserEdited: Boolean = false
 )
 
 @Entity(

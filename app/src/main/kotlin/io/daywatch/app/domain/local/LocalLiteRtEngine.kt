@@ -12,7 +12,9 @@ import com.google.ai.edge.litertlm.Message
 import com.google.ai.edge.litertlm.SamplerConfig
 import com.google.ai.edge.litertlm.ThinkingConfig
 import io.daywatch.app.data.db.SegmentSearchHit
+import io.daywatch.app.domain.AskTurn
 import io.daywatch.app.domain.ConversationDigest
+import io.daywatch.app.domain.FollowUp
 import io.daywatch.app.domain.KoreanOutput
 import io.daywatch.app.domain.TranscribedSegment
 import io.daywatch.app.shared.WavUtils
@@ -311,6 +313,7 @@ object LocalLiteRtEngine {
     suspend fun answerQuestion(
         context: Context,
         question: String,
+        history: List<AskTurn>,
         citations: List<SegmentSearchHit>,
         modelPath: String,
         useGpu: Boolean,
@@ -325,14 +328,16 @@ object LocalLiteRtEngine {
                         "[${idx + 1}] (${hit.conversationTitle}, ${timeFmt.format(Date(hit.startedAtMs))}): ${hit.text}"
                     }.joinToString("\n")
 
+                    val prompt = FollowUp.prompt(question, history, contextLines)
                     writeKorean(
                         engine = engine,
                         instruction = "제공된 대화 발췌문만을 근거로 한국어로 간결하게 답하세요. " +
-                            "근거 번호 [1] 등을 함께 표시하세요." + KOREAN_ONLY,
-                        prompt = "질문: $question\n\n대화 기록:\n$contextLines",
-                        source = "$question\n$contextLines",
+                            "근거 번호 [1] 등을 함께 표시하세요." +
+                            (if (history.isEmpty()) "" else FollowUp.INSTRUCTION) + KOREAN_ONLY,
+                        prompt = prompt,
+                        source = prompt,
                         textOf = { it },
-                        parse = { raw -> raw.trim().takeIf { it.isNotEmpty() } }
+                        parse = { raw -> FollowUp.answerOnly(raw).takeIf { it.isNotEmpty() } }
                     )
                 }
             }.onFailure {

@@ -47,7 +47,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import io.daywatch.app.domain.AskAnswer
+import io.daywatch.app.data.db.SegmentSearchHit
+import io.daywatch.app.domain.AskTurn
 import io.daywatch.app.ui.AskDateFilter
 import io.daywatch.app.ui.theme.DaywatchColors
 import java.text.SimpleDateFormat
@@ -60,15 +61,18 @@ import java.util.TimeZone
 fun AskScreen(
     selectedFilter: AskDateFilter,
     customDayKey: String,
-    isLoading: Boolean,
-    answer: AskAnswer?,
+    pendingQuestion: String?,
+    turns: List<AskTurn>,
     onSelectFilter: (AskDateFilter) -> Unit,
     onSelectCustomDay: (String) -> Unit,
     onAsk: (String) -> Unit,
+    onStartNew: () -> Unit,
     onOpenConversation: (String) -> Unit,
     onPlayCitation: (filePath: String?, startMs: Long, segmentId: String) -> Unit
 ) {
     var query by remember { mutableStateOf("") }
+    // Turns whose sentences the user opened or closed by hand
+    var citationsOpen by remember { mutableStateOf(emptyMap<Long, Boolean>()) }
     var showDatePicker by remember { mutableStateOf(false) }
     val dateFmt = SimpleDateFormat("M/d HH:mm", Locale.KOREA)
 
@@ -170,22 +174,25 @@ fun AskScreen(
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
-                placeholder = { Text("예: 부동산 계약 조건이나 관리비 얼마였지?", color = DaywatchColors.Faint) },
+                placeholder = {
+                    Text(
+                        text = if (turns.isEmpty()) "예: 캠핑장 입장이 몇 시였지?" else "이어서 물어보세요. 예: 그럼 언제까지야?",
+                        color = DaywatchColors.Faint
+                    )
+                },
                 trailingIcon = {
-                    if (isLoading) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(20.dp),
-                            color = DaywatchColors.Peach,
-                            strokeWidth = 2.dp
+                    IconButton(
+                        onClick = {
+                            onAsk(query)
+                            query = ""
+                        },
+                        enabled = pendingQuestion == null && query.isNotBlank()
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.Send,
+                            contentDescription = "질문하기",
+                            tint = if (pendingQuestion == null) DaywatchColors.Peach else DaywatchColors.Faint
                         )
-                    } else {
-                        IconButton(onClick = { onAsk(query) }) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.Send,
-                                contentDescription = "질문하기",
-                                tint = DaywatchColors.Peach
-                            )
-                        }
                     }
                 },
                 shape = RoundedCornerShape(16.dp),
@@ -199,9 +206,21 @@ fun AskScreen(
                 ),
                 modifier = Modifier.fillMaxWidth()
             )
+            if (turns.isNotEmpty()) {
+                Text(
+                    text = "새 주제로 묻기",
+                    color = DaywatchColors.Sub,
+                    fontSize = 13.sp,
+                    modifier = Modifier
+                        .padding(top = 4.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(onClick = onStartNew)
+                        .padding(horizontal = 4.dp, vertical = 10.dp)
+                )
+            }
         }
 
-        if (answer == null) {
+        if (turns.isEmpty() && pendingQuestion == null) {
             item {
                 val quickPrompts = listOf(
                     "블루투스가 끊기면 어떻게 하기로 했지?",
@@ -220,106 +239,147 @@ fun AskScreen(
                                 .clip(RoundedCornerShape(14.dp))
                                 .background(DaywatchColors.Surface)
                                 .border(1.dp, DaywatchColors.Border, RoundedCornerShape(14.dp))
-                                .clickable {
-                                    query = sample
-                                    onAsk(sample)
-                                }
+                                .clickable { onAsk(sample) }
                                 .padding(14.dp)
                         )
                     }
                 }
             }
-        } else {
-            item {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(DaywatchColors.Surface)
-                        .border(1.dp, DaywatchColors.Border, RoundedCornerShape(20.dp))
-                        .padding(18.dp)
-                ) {
+        }
+
+        pendingQuestion?.let { question ->
+            item(key = "pending") {
+                AnswerCard(question) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            color = DaywatchColors.Peach,
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text("기록에서 찾고 있어요", color = DaywatchColors.Sub, fontSize = 14.sp)
+                    }
+                }
+            }
+        }
+
+        // The newest answer is right below the question box, with its sentences open
+        turns.asReversed().forEachIndexed { index, turn ->
+            val showCitations = citationsOpen[turn.id] ?: (index == 0)
+            item(key = "turn_${turn.id}") {
+                AnswerCard(turn.question) {
                     Text(
-                        text = "답변",
-                        color = DaywatchColors.Peach,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = answer.answer,
+                        text = turn.answer.answer,
                         color = DaywatchColors.Cream,
                         fontSize = 15.sp,
                         lineHeight = 23.sp
                     )
-                }
-            }
-
-            if (answer.citations.isNotEmpty()) {
-                item {
-                    Text(
-                        text = "근거가 된 대화 문장",
-                        color = DaywatchColors.Faint,
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(top = 4.dp)
-                    )
-                }
-
-                items(answer.citations, key = { it.segmentId }) { hit ->
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(DaywatchColors.Surface)
-                            .border(1.dp, DaywatchColors.Border, RoundedCornerShape(16.dp))
-                            .clickable { onOpenConversation(hit.conversationId) }
-                            .padding(14.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = hit.conversationTitle,
-                                color = DaywatchColors.Peach,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Text(
-                                text = dateFmt.format(Date(hit.startedAtMs)),
-                                color = DaywatchColors.Faint,
-                                fontSize = 12.sp
-                            )
-                        }
-                        Spacer(modifier = Modifier.height(6.dp))
+                    if (turn.answer.citations.isNotEmpty()) {
                         Text(
-                            text = hit.text,
-                            color = DaywatchColors.Cream,
-                            fontSize = 14.sp,
-                            lineHeight = 20.sp
+                            text = if (showCitations) "근거 문장 접기" else "근거 문장 ${turn.answer.citations.size}개 보기",
+                            color = DaywatchColors.Peach,
+                            fontSize = 12.sp,
+                            modifier = Modifier
+                                .padding(top = 6.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    citationsOpen = citationsOpen + (turn.id to !showCitations)
+                                }
+                                .padding(vertical = 8.dp)
                         )
-                        if (hit.audioFilePath != null) {
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(DaywatchColors.SurfaceElevated)
-                                    .clickable {
-                                        onPlayCitation(hit.audioFilePath, hit.startMs, hit.segmentId)
-                                    }
-                                    .padding(horizontal = 10.dp, vertical = 6.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.PlayArrow,
-                                    contentDescription = null,
-                                    tint = DaywatchColors.Peach,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text("이 부분 녹음 듣기", color = DaywatchColors.Peach, fontSize = 12.sp)
-                            }
-                        }
                     }
                 }
+            }
+            if (showCitations) {
+                items(turn.answer.citations, key = { "${turn.id}_${it.segmentId}" }) { hit ->
+                    CitationCard(
+                        hit = hit,
+                        dateLabel = dateFmt.format(Date(hit.startedAtMs)),
+                        onOpen = { onOpenConversation(hit.conversationId) },
+                        onPlay = { onPlayCitation(hit.audioFilePath, hit.startMs, hit.segmentId) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AnswerCard(question: String, content: @Composable () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(20.dp))
+            .background(DaywatchColors.Surface)
+            .border(1.dp, DaywatchColors.Border, RoundedCornerShape(20.dp))
+            .padding(18.dp)
+    ) {
+        Text(
+            text = question,
+            color = DaywatchColors.Peach,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.SemiBold
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        content()
+    }
+}
+
+@Composable
+private fun CitationCard(
+    hit: SegmentSearchHit,
+    dateLabel: String,
+    onOpen: () -> Unit,
+    onPlay: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(DaywatchColors.Surface)
+            .border(1.dp, DaywatchColors.Border, RoundedCornerShape(16.dp))
+            .clickable(onClick = onOpen)
+            .padding(14.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = hit.conversationTitle,
+                color = DaywatchColors.Peach,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = dateLabel,
+                color = DaywatchColors.Faint,
+                fontSize = 12.sp
+            )
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = hit.text,
+            color = DaywatchColors.Cream,
+            fontSize = 14.sp,
+            lineHeight = 20.sp
+        )
+        if (hit.audioFilePath != null) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(DaywatchColors.SurfaceElevated)
+                    .clickable(onClick = onPlay)
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PlayArrow,
+                    contentDescription = null,
+                    tint = DaywatchColors.Peach,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("이 부분 녹음 듣기", color = DaywatchColors.Peach, fontSize = 12.sp)
             }
         }
     }

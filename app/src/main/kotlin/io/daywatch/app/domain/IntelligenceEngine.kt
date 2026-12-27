@@ -49,6 +49,10 @@ data class AskAnswer(
 
 class IntelligenceEngine(private val context: Context? = null) {
 
+    private companion object {
+        const val MAX_CITATIONS = 6
+    }
+
     private val client = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
@@ -190,7 +194,8 @@ class IntelligenceEngine(private val context: Context? = null) {
         question: String,
         candidates: List<SegmentSearchHit>,
         settings: DaywatchSettings,
-        precomputedVectors: Map<String, FloatArray> = emptyMap()
+        precomputedVectors: Map<String, FloatArray> = emptyMap(),
+        history: List<AskTurn> = emptyList()
     ): AskAnswer {
         if (candidates.isEmpty()) {
             return AskAnswer(
@@ -199,7 +204,7 @@ class IntelligenceEngine(private val context: Context? = null) {
             )
         }
 
-        val ranked = rankSegmentsSemantically(question, candidates, precomputedVectors).take(6)
+        val ranked = rankForQuestion(question, history, candidates, precomputedVectors)
 
         if (settings.processingMode == ProcessingMode.LOCAL_LITERT &&
             context != null &&
@@ -209,6 +214,7 @@ class IntelligenceEngine(private val context: Context? = null) {
             val localAns = LocalLiteRtEngine.answerQuestion(
                 context = context,
                 question = question,
+                history = history,
                 citations = ranked,
                 modelPath = settings.localModelPath,
                 useGpu = settings.localModelUseGpu,
@@ -220,7 +226,7 @@ class IntelligenceEngine(private val context: Context? = null) {
         }
 
         if (settings.processingMode == ProcessingMode.SERVER_API && settings.llmApiKey.isNotBlank()) {
-            val remote = runCatching { answerViaLlm(question, ranked, settings) }.getOrNull()
+            val remote = runCatching { answerViaLlm(question, history, ranked, settings) }.getOrNull()
             if (remote != null) return remote
         }
 
@@ -334,6 +340,7 @@ class IntelligenceEngine(private val context: Context? = null) {
 
     private suspend fun answerViaLlm(
         question: String,
+        history: List<AskTurn>,
         citations: List<SegmentSearchHit>,
         settings: DaywatchSettings
     ): AskAnswer = withContext(Dispatchers.IO) {
@@ -360,7 +367,7 @@ class IntelligenceEngine(private val context: Context? = null) {
                     add(
                         buildJsonObject {
                             put("role", "user")
-                            put("content", "질문: $question\n\n대화 기록:\n$contextLines")
+                            put("content", FollowUp.prompt(question, history, contextLines))
                         }
                     )
                 }
@@ -433,6 +440,24 @@ class IntelligenceEngine(private val context: Context? = null) {
             todos = todos,
             createNote = shouldCreateNote
         )
+    }
+
+    /** Up to six sentences to answer from. A follow-up also finds sentences through the question before it. */
+    private fun rankForQuestion(
+        question: String,
+        history: List<AskTurn>,
+        candidates: List<SegmentSearchHit>,
+        vectors: Map<String, FloatArray>
+    ): List<SegmentSearchHit> {
+        val own = rankSegmentsSemantically(question, candidates, vectors)
+        if (history.isEmpty()) return own.take(MAX_CITATIONS)
+        val together = rankSegmentsSemantically(FollowUp.searchText(question, history), candidates, vectors)
+        val ordered = if (own.isEmpty() || FollowUp.pointsBack(question)) {
+            together.take(3) + FollowUp.nearLastAnswer(history, candidates).take(3) + own.take(2)
+        } else {
+            own.take(4) + together.take(2)
+        }
+        return ordered.distinctBy { it.segmentId }.take(MAX_CITATIONS)
     }
 
     internal fun rankSegmentsSemantically(

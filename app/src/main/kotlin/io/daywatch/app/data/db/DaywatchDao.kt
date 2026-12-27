@@ -58,6 +58,10 @@ interface DaywatchDao {
     @Query("SELECT * FROM notes WHERE id = :id")
     suspend fun getNoteWithTodos(id: String): NoteWithTodos?
 
+    @Transaction
+    @Query("SELECT * FROM notes WHERE conversationId = :conversationId LIMIT 1")
+    suspend fun getNoteForConversation(conversationId: String): NoteWithTodos?
+
     @Query("SELECT * FROM todo_items WHERE conversationId = :conversationId")
     suspend fun getTodosForConversation(conversationId: String): List<TodoItemEntity>
 
@@ -173,6 +177,29 @@ interface DaywatchDao {
                 insertTodos(todos)
             }
         }
+    }
+
+    @Query(
+        """
+        UPDATE notes SET title = :title, summary = :summary, keyPointsJoined = :keyPointsJoined, isUserEdited = 1
+        WHERE id = :noteId
+        """
+    )
+    suspend fun updateNoteText(noteId: String, title: String, summary: String, keyPointsJoined: String): Int
+
+    @Query("UPDATE conversations SET title = :title, summary = :summary WHERE id = :conversationId")
+    suspend fun updateConversationText(conversationId: String, title: String, summary: String)
+
+    /**
+     * Saves a note the user rewrote, and shows the same title and summary on its conversation.
+     * Returns false when the note no longer exists.
+     */
+    @Transaction
+    suspend fun saveEditedNote(note: NoteEntity, embeddings: List<SegmentEmbeddingEntity>): Boolean {
+        if (updateNoteText(note.id, note.title, note.summary, note.keyPointsJoined) == 0) return false
+        updateConversationText(note.conversationId, note.title, note.summary)
+        upsertEmbeddings(embeddings)
+        return true
     }
 
     @Query("UPDATE todo_items SET isCompleted = :completed WHERE id = :todoId")

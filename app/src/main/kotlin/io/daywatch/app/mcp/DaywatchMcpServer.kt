@@ -3,6 +3,7 @@ package io.daywatch.app.mcp
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.LinkProperties
+import android.util.Log
 import io.daywatch.app.data.db.DaywatchDao
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -15,6 +16,7 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.add
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
@@ -34,13 +36,16 @@ data class McpServerState(
     val isRunning: Boolean = false,
     val localIp: String = "127.0.0.1",
     val port: Int = DaywatchMcpServer.PORT,
+    /** Identifies this phone's certificate to the PC. Empty until the server has started once. */
+    val fingerprint: String = "",
     val lastClientInfo: String? = null
 )
 
 /**
  * Local Wi-Fi Read-Only MCP endpoint running inside the Android phone app.
- * Only exposes read-only tools: `search`, `read_transcript`, `read_note`, `daily_summary`.
- * Write, edit, or delete operations do not exist. Protected by a session passcode.
+ * Only exposes read-only tools: `search`, `read_transcript`, `read_note`, `list_todos`, `daily_summary`.
+ * Write, edit, or delete operations do not exist. Everything travels over TLS with the phone's own
+ * certificate ([McpTlsIdentity]) and needs the passcode.
  */
 class DaywatchMcpServer(
     private val context: Context,
@@ -49,6 +54,7 @@ class DaywatchMcpServer(
 ) {
     companion object {
         const val PORT = 38472
+        private const val TAG = "DaywatchMcp"
         private val json = Json { ignoreUnknownKeys = true }
     }
 
@@ -68,18 +74,29 @@ class DaywatchMcpServer(
         }
 
         acceptJob = scope.launch(Dispatchers.IO) {
-            val ss = runCatching { ServerSocket(PORT) }.getOrNull() ?: return@launch
+            val fingerprint: String
+            val ss: ServerSocket
+            try {
+                fingerprint = McpTlsIdentity.fingerprint()
+                ss = McpTlsIdentity.serverSocketFactory().createServerSocket(PORT)
+            } catch (e: Exception) {
+                Log.w(TAG, "MCP server could not start", e)
+                return@launch
+            }
             serverSocket = ss
             _state.value = McpServerState(
                 isRunning = true,
                 localIp = resolveLocalIpv4(context),
-                port = PORT
+                port = PORT,
+                fingerprint = fingerprint
             )
             try {
                 while (isActive && !ss.isClosed) {
                     val client = runCatching { ss.accept() }.getOrNull() ?: break
                     launch(Dispatchers.IO) {
-                        handleClient(client)
+                        // A port scan, a plain HTTP request, or a dropped connection must not end the app
+                        runCatching { handleClient(client) }
+                            .onFailure { Log.w(TAG, "MCP request failed: ${it.message}") }
                     }
                 }
             } finally {
@@ -174,7 +191,7 @@ class DaywatchMcpServer(
                 if (query.isEmpty()) {
                     """{"matches":[]}"""
                 } else {
-                    val hits = dao.searchSegments(query, limit = 25)
+                    val hits = dao.searchSegments(escapeLike(query), limit = 25)
                     val timeFmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.KOREA)
                     buildJsonObject {
                         put(
@@ -228,7 +245,7 @@ class DaywatchMcpServer(
 
             "read_note" -> {
                 val id = args["id"]?.jsonPrimitive?.content?.trim().orEmpty()
-                val note = dao.getNoteWithTodos(id)
+                val note = dao.getNoteWithTodos(id) ?: dao.getNoteForConversation(id)
                 if (note == null) {
                     """{"error":"Note not found"}"""
                 } else {
@@ -262,6 +279,31 @@ class DaywatchMcpServer(
                 }
             }
 
+            "list_todos" -> {
+                val includeCompleted = args["includeCompleted"]?.jsonPrimitive?.booleanOrNull ?: false
+                buildJsonObject {
+                    put(
+                        "todos",
+                        buildJsonArray {
+                            dao.getAllNotesWithTodos().forEach { note ->
+                                note.todos.filter { includeCompleted || !it.isCompleted }.forEach { todo ->
+                                    add(
+                                        buildJsonObject {
+                                            put("content", todo.content)
+                                            put("isCompleted", todo.isCompleted)
+                                            put("day", note.note.dayKey)
+                                            put("noteId", note.note.id)
+                                            put("noteTitle", note.note.title)
+                                            put("conversationId", note.note.conversationId)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    )
+                }.toString()
+            }
+
             "daily_summary" -> {
                 val day = args["day"]?.jsonPrimitive?.content?.trim().orEmpty()
                     .ifEmpty { SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()) }
@@ -292,6 +334,9 @@ class DaywatchMcpServer(
             else -> """{"error":"Unknown or disallowed tool (read-only only)"}"""
         }
     }
+
+    /** The query is plain text, so its % and _ must not work as wildcards. */
+    private fun escapeLike(text: String): String = text.replace(Regex("[\\\\%_]")) { "\\" + it.value }
 
     private fun readHeaders(input: BufferedInputStream): String? {
         val sb = StringBuilder()

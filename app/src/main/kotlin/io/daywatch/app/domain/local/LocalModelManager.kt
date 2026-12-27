@@ -9,10 +9,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
-import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.TimeUnit
@@ -23,6 +21,7 @@ data class LocalModelPreset(
     val description: String,
     val fileName: String,
     val sizeLabel: String,
+    val sizeBytes: Long,
     val downloadUrl: String,
     val supportsAudio: Boolean
 )
@@ -35,6 +34,11 @@ data class ModelDownloadState(
     val error: String? = null
 )
 
+/**
+ * The links name an exact revision. The publisher replaces these files for newer LiteRT-LM versions under
+ * the same name, and a newer Qwen3 file made 0.16.1 drop the whole prompt without any error. Move a revision
+ * only together with the library, and check real answers afterwards.
+ */
 object LocalModelCatalog {
     val presets = listOf(
         LocalModelPreset(
@@ -43,7 +47,8 @@ object LocalModelCatalog {
             description = "가볍고 빠른 한국어 대화 요약 및 질의응답 모델",
             fileName = "Qwen3-1.7B_dynamic_wi4b32_afp32.litertlm",
             sizeLabel = "932 MB",
-            downloadUrl = "https://huggingface.co/litert-community/Qwen3-1.7B/resolve/main/Qwen3-1.7B_dynamic_wi4b32_afp32.litertlm",
+            sizeBytes = 977_184_032L,
+            downloadUrl = "https://huggingface.co/litert-community/Qwen3-1.7B/resolve/73fbc3fe8271c162a603ee66f6e7ed25b6211195/Qwen3-1.7B_dynamic_wi4b32_afp32.litertlm",
             supportsAudio = false
         ),
         LocalModelPreset(
@@ -52,7 +57,8 @@ object LocalModelCatalog {
             description = "음성 파일 직접 전사(STT)까지 지원하는 멀티모달 모델",
             fileName = "gemma-4-E2B-it.litertlm",
             sizeLabel = "2.41 GB",
-            downloadUrl = "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm",
+            sizeBytes = 2_588_147_712L,
+            downloadUrl = "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/0cf3bf1bda4b23e529296ca85ea8ba97807e027c/gemma-4-E2B-it.litertlm",
             supportsAudio = true
         )
     )
@@ -85,63 +91,32 @@ class LocalModelManager(private val context: Context) {
         onCompleted: suspend (File, Boolean) -> Unit
     ) = withContext(Dispatchers.IO) {
         val target = File(modelsDir(), preset.fileName)
-        if (target.exists() && target.length() > 10_000_000L) {
+        if (target.length() >= preset.sizeBytes / 10 * 9) {
             _downloadState.value = ModelDownloadState()
             onCompleted(target, preset.supportsAudio)
             return@withContext
         }
 
-        val partFile = File(modelsDir(), "${preset.fileName}.part")
         _downloadState.value = ModelDownloadState(
             isDownloading = true,
             activePresetId = preset.id
         )
 
         try {
-            val request = Request.Builder().url(preset.downloadUrl).build()
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    error("다운로드 실패 (HTTP ${response.code})")
-                }
-                val body = response.body ?: error("응답 본문이 비어 있습니다.")
-                val total = body.contentLength().coerceAtLeast(0L)
-                var copied = 0L
-
-                body.byteStream().use { input ->
-                    FileOutputStream(partFile).use { output ->
-                        val buffer = ByteArray(64 * 1024)
-                        var lastUiUpdate = 0L
-                        while (isActive) {
-                            val read = input.read(buffer)
-                            if (read == -1) break
-                            output.write(buffer, 0, read)
-                            copied += read
-                            val now = System.currentTimeMillis()
-                            if (now - lastUiUpdate >= 250L) {
-                                lastUiUpdate = now
-                                _downloadState.value = ModelDownloadState(
-                                    isDownloading = true,
-                                    activePresetId = preset.id,
-                                    downloadedBytes = copied,
-                                    totalBytes = total
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-            if (target.exists()) target.delete()
-            if (!partFile.renameTo(target)) {
-                error("모델 파일 저장에 실패했습니다.")
+            client.downloadModel(preset.downloadUrl, target) { copied, total ->
+                _downloadState.value = ModelDownloadState(
+                    isDownloading = true,
+                    activePresetId = preset.id,
+                    downloadedBytes = copied,
+                    totalBytes = total
+                )
             }
             _downloadState.value = ModelDownloadState()
             onCompleted(target, preset.supportsAudio)
         } catch (e: CancellationException) {
-            partFile.delete()
             _downloadState.value = ModelDownloadState()
             throw e
         } catch (e: Throwable) {
-            partFile.delete()
             _downloadState.value = ModelDownloadState(error = e.message ?: "다운로드 중 오류가 발생했어요.")
         }
     }

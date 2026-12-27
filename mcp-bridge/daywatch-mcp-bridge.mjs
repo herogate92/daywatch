@@ -1,28 +1,47 @@
 #!/usr/bin/env node
 /**
  * Zero-dependency Node 18+ stdio MCP bridge for Daywatch Android.
- * Connects over local Wi-Fi to the read-only HTTP server exposed by the Daywatch Android app.
+ * Connects over local Wi-Fi to the read-only HTTPS server exposed by the Daywatch Android app.
+ * The phone uses its own certificate, so it is recognized by the SHA-256 fingerprint shown in the app.
  *
  * Usage:
- *   node daywatch-mcp-bridge.mjs --url http://192.168.x.x:38472 --token YOUR_PASSCODE
+ *   node daywatch-mcp-bridge.mjs --url https://192.168.x.x:38472 --token YOUR_PASSCODE --fingerprint SHA256
  */
 
+import http from "node:http";
 import readline from "node:readline";
+import tls from "node:tls";
+
+const TIMEOUT_MS = 15_000;
 
 function parseArgs(argv) {
-  const args = { url: process.env.DAYWATCH_URL || "", token: process.env.DAYWATCH_TOKEN || "" };
+  const args = {
+    url: process.env.DAYWATCH_URL || "",
+    token: process.env.DAYWATCH_TOKEN || "",
+    fingerprint: process.env.DAYWATCH_FINGERPRINT || ""
+  };
   for (let i = 2; i < argv.length; i++) {
     if (argv[i] === "--url" && argv[i + 1]) args.url = argv[++i];
     else if (argv[i] === "--token" && argv[i + 1]) args.token = argv[++i];
+    else if (argv[i] === "--fingerprint" && argv[i + 1]) args.fingerprint = argv[++i];
   }
   return args;
 }
 
-const { url, token } = parseArgs(process.argv);
-if (!url || !token) {
-  process.stderr.write("Usage: node daywatch-mcp-bridge.mjs --url http://<phone-ip>:38472 --token <passcode>\n");
+function fail(message) {
+  process.stderr.write(`${message}\n`);
   process.exit(1);
 }
+
+const hexOnly = (text) => text.replace(/[^0-9a-f]/gi, "").toLowerCase();
+
+const { url, token, fingerprint } = parseArgs(process.argv);
+if (!url || !token || !fingerprint) {
+  fail("Usage: node daywatch-mcp-bridge.mjs --url https://<phone-ip>:38472 --token <passcode> --fingerprint <sha256>");
+}
+if (!URL.canParse(url) || new URL(url).protocol !== "https:") fail("The Daywatch URL must start with https://");
+if (hexOnly(fingerprint).length !== 64) fail("The fingerprint must be the 64 hex digits shown in the Daywatch app");
+const phone = new URL(url);
 
 const TOOLS = [
   {
@@ -45,11 +64,19 @@ const TOOLS = [
   },
   {
     name: "read_note",
-    description: "Read a structured note summary, key points, and todos by note id.",
+    description: "Read a structured note summary, key points, and todos by note id or conversationId.",
     inputSchema: {
       type: "object",
       properties: { id: { type: "string" } },
       required: ["id"]
+    }
+  },
+  {
+    name: "list_todos",
+    description: "List open todos from all notes (read-only). Set includeCompleted to also list finished ones.",
+    inputSchema: {
+      type: "object",
+      properties: { includeCompleted: { type: "boolean" } }
     }
   },
   {
@@ -66,20 +93,58 @@ function send(msg) {
   process.stdout.write(JSON.stringify(msg) + "\n");
 }
 
-async function callPhoneTool(name, args) {
-  const res = await fetch(`${url.replace(/\/$/, "")}/mcp/tool`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${token}`
-    },
-    body: JSON.stringify({ name, arguments: args || {} })
+/** Opens a TLS connection and only hands it over when the certificate is the phone's. */
+function connectToPhone() {
+  return new Promise((resolve, reject) => {
+    const socket = tls.connect({
+      host: phone.hostname,
+      port: Number(phone.port || 443),
+      minVersion: "TLSv1.2",
+      // No authority signs the phone's certificate; the fingerprint below replaces that check
+      rejectUnauthorized: false
+    });
+    socket.setTimeout(TIMEOUT_MS, () => socket.destroy(new Error("The phone did not answer in time")));
+    socket.once("error", reject);
+    socket.once("secureConnect", () => {
+      const actual = hexOnly(socket.getPeerCertificate().fingerprint256 || "");
+      if (actual === hexOnly(fingerprint)) {
+        resolve(socket);
+      } else {
+        socket.destroy();
+        reject(new Error("The certificate fingerprint does not match the phone. The passcode was not sent."));
+      }
+    });
   });
-  const text = await res.text();
-  if (!res.ok) {
-    throw new Error(`Daywatch Phone HTTP ${res.status}: ${text}`);
-  }
-  return text;
+}
+
+async function callPhoneTool(name, args) {
+  const socket = await connectToPhone();
+  const body = JSON.stringify({ name, arguments: args || {} });
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      createConnection: () => socket,
+      host: phone.hostname,
+      method: "POST",
+      path: "/mcp/tool",
+      headers: {
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(body),
+        Authorization: `Bearer ${token}`
+      }
+    });
+    req.once("error", reject);
+    req.once("response", (res) => {
+      const chunks = [];
+      res.on("data", (chunk) => chunks.push(chunk));
+      res.once("error", reject);
+      res.once("end", () => {
+        const text = Buffer.concat(chunks).toString("utf8");
+        if (res.statusCode === 200) resolve(text);
+        else reject(new Error(`Daywatch Phone HTTP ${res.statusCode}: ${text}`));
+      });
+    });
+    req.end(body);
+  });
 }
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });

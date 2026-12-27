@@ -37,6 +37,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -49,6 +50,7 @@ import androidx.compose.ui.unit.sp
 import io.daywatch.app.data.db.ConversationWithSegments
 import io.daywatch.app.data.db.DailySummaryEntity
 import io.daywatch.app.data.db.NoteWithTodos
+import io.daywatch.app.domain.ProcessingOverview
 import io.daywatch.app.domain.RecentTopicsBriefing
 import io.daywatch.app.shared.DaywatchProtocol
 import io.daywatch.app.shared.WatchRecordingState
@@ -71,6 +73,7 @@ fun HomeScreen(
     watchStatus: WatchStatusSnapshot,
     isPhoneRecording: Boolean,
     phoneRecordingMs: Long,
+    processing: ProcessingOverview?,
     onSelectDay: (String) -> Unit,
     onRefreshDailyBriefing: (String) -> Unit,
     onRefreshWatch: () -> Unit,
@@ -111,6 +114,10 @@ fun HomeScreen(
                 onWatchCommand = onWatchCommand,
                 onTogglePhoneRecord = onTogglePhoneRecord
             )
+        }
+
+        if (processing != null) {
+            item(key = "processing") { ProcessingCard(processing) }
         }
 
         item {
@@ -214,6 +221,61 @@ fun HomeScreen(
                     onOpenConversation = onOpenConversation
                 )
             }
+        }
+    }
+}
+
+/** Says that new recordings are on their way, so the timeline does not look like it lost them. */
+@Composable
+private fun ProcessingCard(overview: ProcessingOverview) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(20.dp))
+            .background(DaywatchColors.Surface)
+            .border(1.dp, DaywatchColors.Border, RoundedCornerShape(20.dp))
+            .padding(18.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "새 녹음 정리 중",
+                    color = DaywatchColors.Peach,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(text = overview.label, color = DaywatchColors.Cream, fontSize = 15.sp)
+            }
+            overview.percent?.let {
+                Text(text = "$it%", color = DaywatchColors.Sub, fontSize = 13.sp)
+            }
+        }
+        Spacer(modifier = Modifier.height(12.dp))
+        val bar = Modifier
+            .fillMaxWidth()
+            .height(4.dp)
+        if (overview.percent != null) {
+            LinearProgressIndicator(
+                progress = { overview.percent / 100f },
+                color = DaywatchColors.Peach,
+                trackColor = DaywatchColors.SurfaceElevated,
+                modifier = bar
+            )
+        } else {
+            LinearProgressIndicator(
+                color = DaywatchColors.Peach,
+                trackColor = DaywatchColors.SurfaceElevated,
+                modifier = bar
+            )
+        }
+        if (overview.waitingCount > 0) {
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "${overview.waitingCount}건이 차례를 기다리고 있어요.",
+                color = DaywatchColors.Faint,
+                fontSize = 12.sp
+            )
         }
     }
 }

@@ -2,9 +2,10 @@ package io.daywatch.app.domain
 
 /**
  * Catches words in other scripts that a small language model sometimes slips into Korean text,
- * such as "몇 주ภายใน 공격 여부를".
+ * such as "이틀ภายใน 예약을".
  */
 internal object KoreanOutput {
+    const val MAX_REPORTED_CHARS = 40
 
     private val expectedScripts = setOf(
         Character.UnicodeScript.HANGUL,
@@ -21,6 +22,10 @@ internal object KoreanOutput {
         }
     }
 
+    /** True when Korean text was asked for and [text] has none, such as an English reply to a Korean question. */
+    fun lacksKorean(text: String, source: String): Boolean =
+        Character.UnicodeScript.HANGUL in scriptsIn(source) && Character.UnicodeScript.HANGUL !in scriptsIn(text)
+
     /**
      * Calls [generate] until its text is clean, at most [attempts] times. Returns null when no attempt
      * was usable, so the caller can fall back instead of saving a garbled result.
@@ -34,7 +39,8 @@ internal object KoreanOutput {
     ): T? {
         for (attempt in 1..attempts) {
             val result = generate(attempt) ?: continue
-            val stray = strayText(textOf(result), source)
+            val text = textOf(result)
+            val stray = if (lacksKorean(text, source)) text.take(MAX_REPORTED_CHARS) else strayText(text, source)
             if (stray.isEmpty()) return result
             onStray(attempt, stray)
         }

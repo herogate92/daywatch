@@ -2,9 +2,11 @@ package io.daywatch.app
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -55,6 +57,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -76,6 +79,7 @@ import io.daywatch.app.ui.screens.ConversationDetailScreen
 import io.daywatch.app.ui.screens.HomeScreen
 import io.daywatch.app.ui.screens.McpConnectScreen
 import io.daywatch.app.ui.screens.NotesScreen
+import io.daywatch.app.ui.screens.OnboardingScreen
 import io.daywatch.app.ui.screens.RecordingsScreen
 import io.daywatch.app.ui.screens.SettingsScreen
 import io.daywatch.app.ui.theme.DaywatchColors
@@ -97,7 +101,9 @@ private sealed interface SubRoute {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        // The app is always dark, so the system icons must stay light in the phone's light theme too
+        val darkBars = SystemBarStyle.dark(Color.TRANSPARENT)
+        enableEdgeToEdge(statusBarStyle = darkBars, navigationBarStyle = darkBars)
         setContent {
             DaywatchTheme {
                 DaywatchRoot()
@@ -121,10 +127,11 @@ private fun DaywatchRoot(vm: DaywatchViewModel = viewModel()) {
     val playbackState by vm.playbackState.collectAsStateWithLifecycle()
     val isPhoneRecording by vm.isPhoneRecording.collectAsStateWithLifecycle()
     val phoneRecordingMs by vm.phoneRecordingMs.collectAsStateWithLifecycle()
+    val processing by vm.processing.collectAsStateWithLifecycle()
     val askFilter by vm.askFilter.collectAsStateWithLifecycle()
     val askCustomDayKey by vm.askCustomDayKey.collectAsStateWithLifecycle()
-    val askLoading by vm.askLoading.collectAsStateWithLifecycle()
-    val askAnswer by vm.askAnswer.collectAsStateWithLifecycle()
+    val askPending by vm.askPending.collectAsStateWithLifecycle()
+    val askTurns by vm.askTurns.collectAsStateWithLifecycle()
     val mcpState by vm.mcpState.collectAsStateWithLifecycle()
     val banner by vm.statusBanner.collectAsStateWithLifecycle()
     val installedModels by vm.installedModels.collectAsStateWithLifecycle()
@@ -133,9 +140,11 @@ private fun DaywatchRoot(vm: DaywatchViewModel = viewModel()) {
     val sttDownloadState by vm.sttDownloadState.collectAsStateWithLifecycle()
     val isTestingLocalAi by vm.localAiTesting.collectAsStateWithLifecycle()
     val localAiTestResult by vm.localAiTestResult.collectAsStateWithLifecycle()
+    val onboardingDone by vm.onboardingDone.collectAsStateWithLifecycle()
 
     var currentTab by remember { mutableStateOf(MainTab.HOME) }
     var subRoute by remember { mutableStateOf<SubRoute?>(null) }
+    var guideReopened by rememberSaveable { mutableStateOf(false) }
 
     // Enforce Daywatch's local MCP privacy guarantee: stop server when leaving MCP screen or backgrounding app
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -175,6 +184,38 @@ private fun DaywatchRoot(vm: DaywatchViewModel = viewModel()) {
         if (granted) {
             vm.phoneRecorder.start()
         }
+    }
+
+    if (onboardingDone != true || guideReopened) {
+        Scaffold(
+            containerColor = DaywatchColors.Bg,
+            snackbarHost = { SnackbarHost(snackbarHostState) }
+        ) { innerPadding ->
+            // Stay blank for the moment it takes to learn whether this is a first run
+            if (onboardingDone != null) {
+                OnboardingScreen(
+                    isFirstRun = onboardingDone == false,
+                    settings = settings,
+                    connectedWatch = connectedWatch,
+                    installedModels = installedModels,
+                    modelDownloadState = modelDownloadState,
+                    sttPack = sttPack,
+                    sttDownloadState = sttDownloadState,
+                    onCheckWatch = vm::checkWatch,
+                    onDownloadSttPack = vm::downloadSttPack,
+                    onCancelSttDownload = vm::cancelSttDownload,
+                    onDownloadPreset = vm::downloadLocalModel,
+                    onCancelModelDownload = vm::cancelModelDownload,
+                    onSelectInstalledModel = vm::selectInstalledModel,
+                    onFinish = {
+                        guideReopened = false
+                        vm.completeOnboarding()
+                    },
+                    modifier = Modifier.padding(innerPadding)
+                )
+            }
+        }
+        return
     }
 
     Scaffold(
@@ -355,6 +396,7 @@ private fun DaywatchRoot(vm: DaywatchViewModel = viewModel()) {
                         onSaveApiConfig = vm::saveApiConfig,
                         onSelectRetention = vm::setAudioRetentionDays,
                         onToggleHealth = vm::setHealthContextEnabled,
+                        onOpenGuide = { guideReopened = true },
                         onLoadSample = vm::loadSampleData,
                         onDeleteAll = vm::deleteAllData
                     )
@@ -375,6 +417,7 @@ private fun DaywatchRoot(vm: DaywatchViewModel = viewModel()) {
                                 watchStatus = watchStatus,
                                 isPhoneRecording = isPhoneRecording,
                                 phoneRecordingMs = phoneRecordingMs,
+                                processing = processing,
                                 onSelectDay = vm::selectDay,
                                 onRefreshDailyBriefing = vm::refreshDailyBriefing,
                                 onRefreshWatch = vm::refreshWatchConnection,
@@ -412,11 +455,12 @@ private fun DaywatchRoot(vm: DaywatchViewModel = viewModel()) {
                         MainTab.ASK -> AskScreen(
                             selectedFilter = askFilter,
                             customDayKey = askCustomDayKey,
-                            isLoading = askLoading,
-                            answer = askAnswer,
+                            pendingQuestion = askPending,
+                            turns = askTurns,
                             onSelectFilter = vm::setAskFilter,
                             onSelectCustomDay = vm::setAskCustomDay,
                             onAsk = vm::askQuestion,
+                            onStartNew = vm::startNewQuestions,
                             onOpenConversation = { subRoute = SubRoute.ConversationDetail(it) },
                             onPlayCitation = vm::playSegment
                         )
@@ -424,6 +468,7 @@ private fun DaywatchRoot(vm: DaywatchViewModel = viewModel()) {
                         MainTab.NOTES -> NotesScreen(
                             notes = notes,
                             onToggleTodo = vm::toggleTodo,
+                            onEditNote = vm::editNote,
                             onAddTodo = vm::addTodo,
                             onEditTodo = vm::editTodo,
                             onDeleteTodo = vm::deleteTodo,

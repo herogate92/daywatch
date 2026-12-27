@@ -98,6 +98,7 @@ fun SettingsScreen(
     ) -> Unit,
     onSelectRetention: (Int) -> Unit,
     onToggleHealth: (Boolean) -> Unit,
+    onOpenGuide: () -> Unit,
     onLoadSample: () -> Unit,
     onDeleteAll: () -> Unit
 ) {
@@ -302,6 +303,37 @@ fun SettingsScreen(
                         checkedTrackColor = DaywatchColors.Peach
                     )
                 )
+            }
+        }
+
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(DaywatchColors.Surface)
+                    .border(1.dp, DaywatchColors.Border, RoundedCornerShape(22.dp))
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "처음 안내",
+                    color = DaywatchColors.Cream,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "워치 연결, 권한, AI 모델이 준비됐는지 차례로 확인할 수 있어요.",
+                    color = DaywatchColors.Sub,
+                    fontSize = 13.sp
+                )
+                OutlinedButton(
+                    onClick = onOpenGuide,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("처음 안내 다시 보기", color = DaywatchColors.Peach)
+                }
             }
         }
 

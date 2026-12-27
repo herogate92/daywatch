@@ -6,11 +6,11 @@ import org.junit.Test
 
 class KoreanOutputTest {
 
-    private val source = "대통령은 몇 주 안에 결정하겠다고 밝혔습니다."
+    private val source = "텐트 예약은 이틀 안에 하기로 했어요."
 
     @Test
     fun wordsInOtherScriptsAreFound() {
-        assertEquals("ภายใน", KoreanOutput.strayText("몇 주ภายใน 공격 여부를 결정", source))
+        assertEquals("ภายใน", KoreanOutput.strayText("이틀ภายใน 텐트를 예약", source))
         assertEquals("会議", KoreanOutput.strayText("내일 会議 준비", source))
         assertEquals("скоро", KoreanOutput.strayText("скоро 발표", source))
     }
@@ -28,7 +28,7 @@ class KoreanOutputTest {
 
     @Test
     fun aGarbledAnswerIsWrittenAgain() {
-        val answers = listOf("몇 주ภายใน 결정", null, "몇 주 안에 결정", "부르지 않음")
+        val answers = listOf("이틀ภายใน 예약", null, "이틀 안에 예약", "부르지 않음")
         val strays = mutableListOf<String>()
         var calls = 0
         val result = KoreanOutput.firstClean(
@@ -38,13 +38,20 @@ class KoreanOutputTest {
             onStray = { attempt, stray -> strays += "$attempt:$stray" },
             generate = { answers[it - 1].also { calls++ } }
         )
-        assertEquals("몇 주 안에 결정", result)
+        assertEquals("이틀 안에 예약", result)
         assertEquals(3, calls)
         assertEquals(listOf("1:ภายใน"), strays)
     }
 
     @Test
+    fun aReplyWithoutAnyKoreanIsNotUsed() {
+        val english = "It seems like you might have made a mistake in your message."
+        assertNull(KoreanOutput.firstClean(source, 3, { it: String -> it }) { english })
+        assertEquals("An English talk may stay English", "Budget review", KoreanOutput.firstClean("Let's review the budget.", 3, { it: String -> it }) { "Budget review" })
+    }
+
+    @Test
     fun givesUpInsteadOfReturningGarbledText() {
-        assertNull(KoreanOutput.firstClean(source, 3, { it: String -> it }) { "주ภายใน" })
+        assertNull(KoreanOutput.firstClean(source, 3, { it: String -> it }) { "이틀ภายใน" })
     }
 }

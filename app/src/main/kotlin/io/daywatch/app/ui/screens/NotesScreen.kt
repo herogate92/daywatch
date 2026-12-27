@@ -23,9 +23,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.Share
@@ -66,6 +69,7 @@ import java.util.Locale
 fun NotesScreen(
     notes: List<NoteWithTodos>,
     onToggleTodo: (todoId: String, completed: Boolean) -> Unit,
+    onEditNote: (note: NoteEntity, title: String, summary: String, keyPoints: String) -> Unit,
     onAddTodo: (note: NoteEntity, content: String) -> Unit,
     onEditTodo: (todoId: String, content: String) -> Unit,
     onDeleteTodo: (todoId: String) -> Unit,
@@ -78,6 +82,7 @@ fun NotesScreen(
     val openCount = notes.sumOf { note -> note.todos.count { !it.isCompleted } }
 
     var showOpenTodos by rememberSaveable { mutableStateOf(false) }
+    var editingNote by remember { mutableStateOf<NoteEntity?>(null) }
     var addingTo by remember { mutableStateOf<NoteEntity?>(null) }
     var editing by remember { mutableStateOf<TodoItemEntity?>(null) }
     var deleting by remember { mutableStateOf<TodoItemEntity?>(null) }
@@ -173,6 +178,7 @@ fun NotesScreen(
                     item = item,
                     dateLabel = dateFmt.format(Date(item.note.createdAtMs)),
                     onOpen = { onOpenConversation(item.note.conversationId) },
+                    onEdit = { editingNote = item.note },
                     onShare = { shareText(context, item.note.title, NoteMarkdown.note(item)) },
                     onAddTodo = { addingTo = item.note },
                     todoRow = { todoRow(item.note, it) }
@@ -181,6 +187,16 @@ fun NotesScreen(
         }
     }
 
+    editingNote?.let { note ->
+        NoteEditDialog(
+            note = note,
+            onDismiss = { editingNote = null },
+            onSave = { title, summary, keyPoints ->
+                onEditNote(note, title, summary, keyPoints)
+                editingNote = null
+            }
+        )
+    }
     addingTo?.let { note ->
         TodoTextDialog(
             title = "할 일 추가",
@@ -227,6 +243,7 @@ private fun NoteCard(
     item: NoteWithTodos,
     dateLabel: String,
     onOpen: () -> Unit,
+    onEdit: () -> Unit,
     onShare: () -> Unit,
     onAddTodo: () -> Unit,
     todoRow: @Composable (TodoItemEntity) -> Unit
@@ -249,6 +266,7 @@ private fun NoteCard(
                 )
                 Text(text = dateLabel, color = DaywatchColors.Faint, fontSize = 12.sp)
             }
+            SmallIconButton(Icons.Rounded.Edit, "노트 수정", onEdit)
             SmallIconButton(Icons.Rounded.Share, "노트 공유", onShare)
         }
 
@@ -355,6 +373,59 @@ private fun TodoRow(
             }
         }
     }
+}
+
+@Composable
+private fun NoteEditDialog(
+    note: NoteEntity,
+    onDismiss: () -> Unit,
+    onSave: (title: String, summary: String, keyPoints: String) -> Unit
+) {
+    var title by rememberSaveable { mutableStateOf(note.title) }
+    var summary by rememberSaveable { mutableStateOf(note.summary) }
+    var keyPoints by rememberSaveable { mutableStateOf(note.keyPointsJoined) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = DaywatchColors.SurfaceElevated,
+        title = { Text("노트 수정", color = DaywatchColors.Cream) },
+        text = {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.verticalScroll(rememberScrollState())
+            ) {
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it.replace("\n", " ") },
+                    label = { Text("제목") },
+                    maxLines = 2,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = summary,
+                    onValueChange = { summary = it },
+                    label = { Text("요약") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = keyPoints,
+                    onValueChange = { keyPoints = it },
+                    label = { Text("핵심 (한 줄에 하나씩)") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text(
+                    text = "고친 내용은 대화를 다시 정리해도 그대로 남아요.",
+                    color = DaywatchColors.Faint,
+                    fontSize = 12.sp
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onSave(title, summary, keyPoints) }, enabled = title.isNotBlank()) { Text("저장") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("취소", color = DaywatchColors.Sub) }
+        }
+    )
 }
 
 @Composable

@@ -15,7 +15,7 @@ import io.daywatch.app.wear.sync.WatchSyncManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import java.io.File
 import java.io.RandomAccessFile
@@ -63,6 +63,9 @@ class WatchAudioRecorder(
 
     private var sessionActiveMs: Long = 0L
 
+    /** Keeps the last report of a stopped capture loop from overwriting the idle state. */
+    private val stateLock = Any()
+
     fun startSession() {
         if (recordJob?.isActive == true) return
         val prev = previousJob
@@ -76,7 +79,7 @@ class WatchAudioRecorder(
         recordJob = scope.launch(Dispatchers.IO) {
             // Wait for any prior capture loop's finally block to finish finalizing its WAV chunk
             prev?.join()
-            runCaptureLoop()
+            runCaptureLoop(coroutineContext.job)
         }
     }
 
@@ -95,16 +98,28 @@ class WatchAudioRecorder(
     }
 
     fun stopSession() {
-        previousJob = recordJob
-        recordJob?.cancel()
-        recordJob = null
-        manualPaused = false
-        currentState = WatchRecordingState.IDLE
-        onStateUpdate(WatchRecordingState.IDLE, 0L, 0f)
+        synchronized(stateLock) {
+            // Stopping twice must not forget the loop that is still finishing its file
+            recordJob?.let { previousJob = it }
+            recordJob?.cancel()
+            recordJob = null
+            manualPaused = false
+            currentState = WatchRecordingState.IDLE
+            onStateUpdate(WatchRecordingState.IDLE, 0L, 0f)
+        }
+    }
+
+    /** Reports a state from the capture loop [job], unless that loop was stopped in the meantime. */
+    private fun report(job: Job, state: WatchRecordingState, level: Float) {
+        synchronized(stateLock) {
+            if (!job.isActive) return
+            currentState = state
+            onStateUpdate(state, sessionActiveMs, level)
+        }
     }
 
     @SuppressLint("MissingPermission")
-    private fun runCaptureLoop() {
+    private fun runCaptureLoop(job: Job) {
         val sampleRate = DaywatchProtocol.SAMPLE_RATE_HZ
         val minBuf = AudioRecord.getMinBufferSize(
             sampleRate,
@@ -125,8 +140,8 @@ class WatchAudioRecorder(
         if (audioRecord.state != AudioRecord.STATE_INITIALIZED) {
             Log.e(TAG, "AudioRecord failed to initialize")
             audioRecord.release()
-            currentState = WatchRecordingState.IDLE
-            onStateUpdate(currentState, 0L, 0f)
+            sessionActiveMs = 0L
+            report(job, WatchRecordingState.IDLE, 0f)
             return
         }
 
@@ -199,22 +214,20 @@ class WatchAudioRecorder(
 
         try {
             audioRecord.startRecording()
-            while (scope.isActive && recordJob?.isActive == true) {
+            while (job.isActive) {
                 val readCount = audioRecord.read(shortBuf, 0, shortBuf.size)
                 if (readCount <= 0) continue
 
                 val now = System.currentTimeMillis()
                 if (manualPaused) {
                     closeAndQueueChunk(now)
-                    currentState = WatchRecordingState.PAUSED_MANUAL
-                    onStateUpdate(currentState, sessionActiveMs, 0f)
+                    report(job, WatchRecordingState.PAUSED_MANUAL, 0f)
                     continue
                 }
 
                 if (pauseWhenOffBody && !onBodyProvider()) {
                     closeAndQueueChunk(now)
-                    currentState = WatchRecordingState.PAUSED_OFF_BODY
-                    onStateUpdate(currentState, sessionActiveMs, 0f)
+                    report(job, WatchRecordingState.PAUSED_OFF_BODY, 0f)
                     continue
                 }
 
@@ -245,8 +258,7 @@ class WatchAudioRecorder(
                     if (isSpeech) speechFramesInChunk++
                     heartRateProvider()?.let { hrSamples.add(it) }
 
-                    currentState = WatchRecordingState.RECORDING
-                    onStateUpdate(currentState, sessionActiveMs, normalizedLevel)
+                    report(job, WatchRecordingState.RECORDING, normalizedLevel)
 
                     if (chunkActiveMs >= MAX_CHUNK_ACTIVE_MS) {
                         closeAndQueueChunk(now)
@@ -260,8 +272,7 @@ class WatchAudioRecorder(
                     if (silenceElapsed >= SILENCE_TO_FLUSH_CHUNK_MS && activeRaf != null) {
                         closeAndQueueChunk(now)
                     }
-                    currentState = WatchRecordingState.PAUSED_SILENCE
-                    onStateUpdate(currentState, sessionActiveMs, normalizedLevel * 0.25f)
+                    report(job, WatchRecordingState.PAUSED_SILENCE, normalizedLevel * 0.25f)
                 }
             }
         } catch (t: Throwable) {
